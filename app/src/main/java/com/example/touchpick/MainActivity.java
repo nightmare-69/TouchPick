@@ -8,19 +8,39 @@ import androidx.appcompat.app.AppCompatActivity;
 
 public class MainActivity extends AppCompatActivity {
 
+    private TouchView touchView;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Hide system status bar and navigation bar for full-screen touch area
+        // Hide action bar for full-screen view
         if (getSupportActionBar() != null) {
             getSupportActionBar().hide();
         }
 
-        TouchView touchView = new TouchView(this);
+        touchView = new TouchView(this);
         setContentView(touchView);
 
         hideSystemUI();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Requirement 2: Restart 60 FPS animation when returning to app
+        if (touchView != null) {
+            touchView.startAnimation();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // Requirement 2: Stop animation when app goes to background to save battery
+        if (touchView != null) {
+            touchView.stopAnimation();
+        }
     }
 
     private void hideSystemUI() {

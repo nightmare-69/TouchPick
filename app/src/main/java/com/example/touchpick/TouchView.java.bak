@@ -1,0 +1,634 @@
+package com.example.touchpick;
+
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.PointF;
+import android.graphics.Shader;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.AttributeSet;
+import android.view.Choreographer;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class TouchView extends View {
+
+    // App state machine
+    private static final int STATE_IDLE = 0;
+    private static final int STATE_COUNTING = 1;
+    private static final int STATE_RESULT = 2;
+
+    private int currentState = STATE_IDLE;
+
+    // Target circle size in pixels
+    private static final float BASE_RADIUS = 120f;
+    private static final float WINNER_RADIUS = 150f;
+
+    // Inner helper class to manage animated properties per touch point
+    private static class FingerPoint {
+        int pointerId;
+        float x;
+        float y;
+        float currentRadius = 0f;
+        ValueAnimator appearanceAnimator;
+
+        FingerPoint(int pointerId, float x, float y) {
+            this.pointerId = pointerId;
+            this.x = x;
+            this.y = y;
+        }
+    }
+
+    // Particle representation for winner explosion effect
+    private static class Particle {
+        float x, y;
+        float vx, vy;
+        float radius;
+        int alpha = 255;
+
+        Particle(float startX, float startY, float angle, float speed, float radius) {
+            this.x = startX;
+            this.y = startY;
+            this.vx = (float) (Math.cos(angle) * speed);
+            this.vy = (float) (Math.sin(angle) * speed);
+            this.radius = radius;
+        }
+
+        void update(float progress) {
+            x += vx;
+            y += vy;
+            vx *= 0.95f;
+            vy *= 0.95f;
+            alpha = (int) (255 * (1.0f - progress));
+        }
+    }
+
+    // Ambient floating background bubble helper class
+    private static class BackgroundBubble {
+        float initialX;
+        float x, y;
+        float radius;
+        float speedY;
+        float wobbleSpeed;
+        float wobbleAmount;
+        int alpha;
+    }
+
+    // Active touch points map: PointerID -> FingerPoint
+    private final Map<Integer, FingerPoint> activePointers = new HashMap<>();
+
+    // Explosion particles list
+    private final List<Particle> particles = new ArrayList<>();
+
+    // Ambient background bubbles list
+    private final List<BackgroundBubble> backgroundBubbles = new ArrayList<>();
+
+    // Result tracking
+    private PointF selectedPoint = null;
+    private float selectedCircleRadius = WINNER_RADIUS;
+    private float rippleRadius = 0f;
+    private int rippleAlpha = 0;
+
+    // Paints & Pre-allocated Gradient structures
+    private Paint backgroundPaint;
+    private Paint bubblePaint;
+    private Paint circlePaint;
+    private Paint ringPaint;
+    private Paint selectedCirclePaint;
+    private Paint ripplePaint;
+    private Paint particlePaint;
+
+    private final int[] gradientColors = new int[3];
+    private final float[] gradientPositions = new float[]{0.0f, 0.5f, 1.0f};
+
+    // Random generator
+    private final Random random = new Random();
+
+    // 3-second timer and animators
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable timerRunnable = this::pickRandomFinger;
+
+    private ValueAnimator countdownRingAnimator;
+    private float countdownProgress = 1.0f; // 1.0 = full ring, 0.0 = ring collapsed
+
+    private ValueAnimator winnerScaleAnimator;
+    private ValueAnimator winnerRippleAnimator;
+    private ValueAnimator particleExplosionAnimator;
+    private ValueAnimator fadeOutAnimator;
+
+    // 60 FPS Background animation loop via Choreographer
+    private boolean isAnimating = false;
+    private long animationStartTime = 0;
+    private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            if (isAnimating) {
+                updateBackgroundAnimation();
+                invalidate();
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
+
+    // Executor for network requests (server code untouched)
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private String serverUrl = "http://192.168.1.100:3000/pick";
+
+    public TouchView(Context context) {
+        super(context);
+        init();
+    }
+
+    public TouchView(Context context, @Nullable AttributeSet attrs) {
+        super(context, attrs);
+        init();
+    }
+
+    public TouchView(Context context, @Nullable AttributeSet attrs, int defStyleAttr) {
+        super(context, attrs, defStyleAttr);
+        init();
+    }
+
+    private void init() {
+        // Background Paint
+        backgroundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        // Ambient Floating Bubbles Paint
+        bubblePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        bubblePaint.setColor(Color.WHITE);
+        bubblePaint.setStyle(Paint.Style.FILL);
+
+        // Solid white filled circle for active fingers
+        circlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        circlePaint.setColor(Color.WHITE);
+        circlePaint.setStyle(Paint.Style.FILL);
+
+        // Translucent white contracting ring for 3-second countdown
+        ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ringPaint.setColor(Color.WHITE);
+        ringPaint.setStyle(Paint.Style.STROKE);
+        ringPaint.setStrokeWidth(8f);
+
+        // Solid white circle for selected winner
+        selectedCirclePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        selectedCirclePaint.setColor(Color.WHITE);
+        selectedCirclePaint.setStyle(Paint.Style.FILL);
+
+        // Expanding translucent ripple ring for winner reveal
+        ripplePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        ripplePaint.setColor(Color.WHITE);
+        ripplePaint.setStyle(Paint.Style.STROKE);
+        ripplePaint.setStrokeWidth(6f);
+
+        // Solid white particle paint for particle explosion
+        particlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        particlePaint.setColor(Color.WHITE);
+        particlePaint.setStyle(Paint.Style.FILL);
+
+        // Setup countdown ring animator (3 seconds)
+        countdownRingAnimator = ValueAnimator.ofFloat(1.0f, 0.0f);
+        countdownRingAnimator.setDuration(3000);
+        countdownRingAnimator.setInterpolator(new AccelerateDecelerateInterpolator());
+        countdownRingAnimator.addUpdateListener(animation -> {
+            countdownProgress = (float) animation.getAnimatedValue();
+            invalidate();
+        });
+
+        animationStartTime = SystemClock.uptimeMillis();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (w > 0 && h > 0) {
+            initBackgroundBubbles(w, h);
+        }
+    }
+
+    private void initBackgroundBubbles(int width, int height) {
+        backgroundBubbles.clear();
+        int count = 15; // 15 soft ambient bubbles
+        for (int i = 0; i < count; i++) {
+            BackgroundBubble b = new BackgroundBubble();
+            b.initialX = random.nextFloat() * width;
+            b.x = b.initialX;
+            b.y = random.nextFloat() * height;
+            b.radius = 40f + random.nextFloat() * 100f; // Soft bubble size (40px - 140px)
+            b.speedY = 0.5f + random.nextFloat() * 1.5f; // Upward drift speed
+            b.wobbleSpeed = 0.001f + random.nextFloat() * 0.002f;
+            b.wobbleAmount = 20f + random.nextFloat() * 40f;
+            b.alpha = 20 + random.nextInt(40); // Translucent low alpha (20-60) for calm background
+            backgroundBubbles.add(b);
+        }
+    }
+
+    // Lifecycle helper: Start animation when app is visible (60 FPS)
+    public void startAnimation() {
+        if (!isAnimating) {
+            isAnimating = true;
+            Choreographer.getInstance().postFrameCallback(frameCallback);
+        }
+    }
+
+    // Lifecycle helper: Stop animation when app is paused to save battery
+    public void stopAnimation() {
+        if (isAnimating) {
+            isAnimating = false;
+            Choreographer.getInstance().removeFrameCallback(frameCallback);
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        startAnimation();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        stopAnimation();
+    }
+
+    private void updateBackgroundAnimation() {
+        int width = getWidth();
+        int height = getHeight();
+        if (width <= 0 || height <= 0) return;
+
+        long elapsed = SystemClock.uptimeMillis() - animationStartTime;
+        float timeSec = elapsed / 1000f;
+
+        // Upward floating bubbles update
+        for (BackgroundBubble b : backgroundBubbles) {
+            b.y -= b.speedY;
+            b.x = b.initialX + (float) Math.sin(timeSec * b.wobbleSpeed * 1000f) * b.wobbleAmount;
+
+            // Reset bubble to bottom when drifting past top screen edge
+            if (b.y < -b.radius) {
+                b.y = height + b.radius;
+                b.initialX = random.nextFloat() * width;
+                b.x = b.initialX;
+            }
+        }
+    }
+
+    public void setServerUrl(String url) {
+        this.serverUrl = url;
+    }
+
+    @Override
+    public boolean performClick() {
+        return super.performClick();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        int actionIndex = event.getActionIndex();
+        int pointerId = event.getPointerId(actionIndex);
+
+        // Touch while displaying result resets state back to idle
+        if (currentState == STATE_RESULT) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                performClick();
+                resetStateWithTransition();
+            }
+            return true;
+        }
+
+        switch (action) {
+            case MotionEvent.ACTION_DOWN:
+                performClick();
+                // fall through
+            case MotionEvent.ACTION_POINTER_DOWN:
+                float x = event.getX(actionIndex);
+                float y = event.getY(actionIndex);
+
+                FingerPoint fp = new FingerPoint(pointerId, x, y);
+                activePointers.put(pointerId, fp);
+
+                // Smooth pop-in animation for new finger
+                ValueAnimator appearAnim = ValueAnimator.ofFloat(0f, BASE_RADIUS);
+                appearAnim.setDuration(250);
+                appearAnim.setInterpolator(new OvershootInterpolator(1.5f));
+                appearAnim.addUpdateListener(anim -> {
+                    fp.currentRadius = (float) anim.getAnimatedValue();
+                    invalidate();
+                });
+                fp.appearanceAnimator = appearAnim;
+                appearAnim.start();
+
+                currentState = STATE_COUNTING;
+
+                // Require at least 2 fingers to start 3-second timer and ring animation
+                if (activePointers.size() >= 2) {
+                    restartTimerAndCountdown();
+                } else {
+                    stopTimerAndCountdown();
+                }
+                invalidate();
+                break;
+
+            case MotionEvent.ACTION_MOVE:
+                // Update finger coordinates as they slide
+                for (int i = 0; i < event.getPointerCount(); i++) {
+                    int pid = event.getPointerId(i);
+                    FingerPoint p = activePointers.get(pid);
+                    if (p != null) {
+                        p.x = event.getX(i);
+                        p.y = event.getY(i);
+                    }
+                }
+                invalidate();
+                break;
+
+            case MotionEvent.ACTION_POINTER_UP:
+                FingerPoint removed = activePointers.remove(pointerId);
+                if (removed != null && removed.appearanceAnimator != null) {
+                    removed.appearanceAnimator.cancel();
+                }
+
+                if (activePointers.size() >= 2) {
+                    restartTimerAndCountdown();
+                } else {
+                    stopTimerAndCountdown();
+                    if (activePointers.isEmpty()) {
+                        resetStateWithTransition();
+                    }
+                }
+                invalidate();
+                break;
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                resetStateWithTransition();
+                break;
+        }
+
+        return true;
+    }
+
+    private void restartTimerAndCountdown() {
+        handler.removeCallbacks(timerRunnable);
+        handler.postDelayed(timerRunnable, 3000);
+
+        countdownRingAnimator.cancel();
+        countdownProgress = 1.0f;
+        countdownRingAnimator.start();
+    }
+
+    private void stopTimerAndCountdown() {
+        handler.removeCallbacks(timerRunnable);
+        countdownRingAnimator.cancel();
+        countdownProgress = 0.0f;
+    }
+
+    private void resetStateWithTransition() {
+        stopTimerAndCountdown();
+        cancelWinnerAnimators();
+
+        for (FingerPoint fp : activePointers.values()) {
+            if (fp.appearanceAnimator != null) {
+                fp.appearanceAnimator.cancel();
+            }
+        }
+        activePointers.clear();
+        particles.clear();
+        selectedPoint = null;
+        currentState = STATE_IDLE;
+        invalidate();
+    }
+
+    private void cancelWinnerAnimators() {
+        if (winnerScaleAnimator != null) winnerScaleAnimator.cancel();
+        if (winnerRippleAnimator != null) winnerRippleAnimator.cancel();
+        if (particleExplosionAnimator != null) particleExplosionAnimator.cancel();
+        if (fadeOutAnimator != null) fadeOutAnimator.cancel();
+    }
+
+    private void pickRandomFinger() {
+        if (activePointers.size() < 2) return;
+
+        List<FingerPoint> pointsList = new ArrayList<>(activePointers.values());
+        FingerPoint chosen = pointsList.get(random.nextInt(pointsList.size()));
+
+        selectedPoint = new PointF(chosen.x, chosen.y);
+        currentState = STATE_RESULT;
+        stopTimerAndCountdown();
+
+        // 1. Non-selected circles shrink smoothly to 0
+        fadeOutAnimator = ValueAnimator.ofFloat(BASE_RADIUS, 0f);
+        fadeOutAnimator.setDuration(250);
+        fadeOutAnimator.setInterpolator(new DecelerateInterpolator());
+        fadeOutAnimator.addUpdateListener(anim -> {
+            float val = (float) anim.getAnimatedValue();
+            for (FingerPoint fp : activePointers.values()) {
+                if (fp.pointerId != chosen.pointerId) {
+                    fp.currentRadius = val;
+                }
+            }
+            invalidate();
+        });
+        fadeOutAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                activePointers.clear();
+            }
+        });
+        fadeOutAnimator.start();
+
+        // 2. Winner circle bounce pop animation
+        winnerScaleAnimator = ValueAnimator.ofFloat(BASE_RADIUS, 200f, WINNER_RADIUS);
+        winnerScaleAnimator.setDuration(500);
+        winnerScaleAnimator.setInterpolator(new OvershootInterpolator(2.5f));
+        winnerScaleAnimator.addUpdateListener(anim -> {
+            selectedCircleRadius = (float) anim.getAnimatedValue();
+            invalidate();
+        });
+        winnerScaleAnimator.start();
+
+        // 3. White Particle Explosion in 360 directions
+        spawnParticleExplosion(selectedPoint.x, selectedPoint.y);
+
+        // 4. Expanding translucent ripple pulse around winner
+        winnerRippleAnimator = ValueAnimator.ofFloat(0f, 300f);
+        winnerRippleAnimator.setDuration(1200);
+        winnerRippleAnimator.setRepeatCount(ValueAnimator.INFINITE);
+        winnerRippleAnimator.setInterpolator(new DecelerateInterpolator());
+        winnerRippleAnimator.addUpdateListener(anim -> {
+            rippleRadius = (float) anim.getAnimatedValue();
+            float fraction = anim.getAnimatedFraction();
+            rippleAlpha = (int) (200 * (1.0f - fraction));
+            invalidate();
+        });
+        winnerRippleAnimator.start();
+
+        // Send result to backend server (code untouched)
+        sendResultToServer(selectedPoint.x, selectedPoint.y, pointsList.size());
+    }
+
+    private void spawnParticleExplosion(float centerX, float centerY) {
+        particles.clear();
+        int particleCount = 40;
+
+        for (int i = 0; i < particleCount; i++) {
+            double angle = (2 * Math.PI / particleCount) * i + (random.nextDouble() * 0.2 - 0.1);
+            float speed = 12f + random.nextFloat() * 20f;
+            float radius = 5f + random.nextFloat() * 10f;
+
+            particles.add(new Particle(centerX, centerY, (float) angle, speed, radius));
+        }
+
+        particleExplosionAnimator = ValueAnimator.ofFloat(0f, 1.0f);
+        particleExplosionAnimator.setDuration(900);
+        particleExplosionAnimator.setInterpolator(new DecelerateInterpolator());
+        particleExplosionAnimator.addUpdateListener(anim -> {
+            float progress = (float) anim.getAnimatedValue();
+            for (Particle p : particles) {
+                p.update(progress);
+            }
+            invalidate();
+        });
+        particleExplosionAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                particles.clear();
+            }
+        });
+        particleExplosionAnimator.start();
+    }
+
+    private void sendResultToServer(float x, float y, int totalFingers) {
+        if (serverUrl == null || serverUrl.isEmpty()) return;
+
+        executor.execute(() -> {
+            try {
+                URL url = new URL(serverUrl);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(3000);
+
+                String jsonPayload = String.format(
+                        Locale.US,
+                        "{\"x\":%.2f, \"y\":%.2f, \"totalFingers\":%d}",
+                        x, y, totalFingers
+                );
+
+                try (OutputStream os = conn.getOutputStream()) {
+                    byte[] input = jsonPayload.getBytes(StandardCharsets.UTF_8);
+                    os.write(input, 0, input.length);
+                }
+
+                conn.getResponseCode();
+                conn.disconnect();
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    @Override
+    protected void onDraw(@NonNull Canvas canvas) {
+        super.onDraw(canvas);
+
+        int width = getWidth();
+        int height = getHeight();
+
+        // Draw animated linear gradient background (Orange -> Pink -> Purple)
+        if (width > 0 && height > 0) {
+            long elapsed = SystemClock.uptimeMillis() - animationStartTime;
+            float phase = (float) (Math.sin(elapsed / 3000.0) * 0.5 + 0.5); // Smooth 0.0 -> 1.0 phase shift
+
+            gradientColors[0] = interpolateColor(0xFFFF6F00, 0xFFD81B60, phase);
+            gradientColors[1] = interpolateColor(0xFFE91E63, 0xFF8E24AA, phase);
+            gradientColors[2] = interpolateColor(0xFF6A1B9A, 0xFFFF6F00, phase);
+
+            LinearGradient gradient = new LinearGradient(
+                    0, 0, width, height,
+                    gradientColors,
+                    gradientPositions,
+                    Shader.TileMode.CLAMP
+            );
+            backgroundPaint.setShader(gradient);
+            canvas.drawRect(0, 0, width, height, backgroundPaint);
+
+            // Draw soft floating background bubbles
+            for (BackgroundBubble b : backgroundBubbles) {
+                bubblePaint.setAlpha(b.alpha);
+                canvas.drawCircle(b.x, b.y, b.radius, bubblePaint);
+            }
+        } else {
+            canvas.drawColor(Color.parseColor("#FF8C00"));
+        }
+
+        if (currentState == STATE_RESULT && selectedPoint != null) {
+            // Draw 360-degree exploding white particles
+            for (Particle p : particles) {
+                if (p.alpha > 0) {
+                    particlePaint.setAlpha(p.alpha);
+                    canvas.drawCircle(p.x, p.y, p.radius, particlePaint);
+                }
+            }
+
+            // Draw expanding ripple pulse around winner
+            if (rippleAlpha > 0) {
+                ripplePaint.setAlpha(rippleAlpha);
+                canvas.drawCircle(selectedPoint.x, selectedPoint.y, selectedCircleRadius + rippleRadius, ripplePaint);
+            }
+
+            // Draw winning circle
+            canvas.drawCircle(selectedPoint.x, selectedPoint.y, selectedCircleRadius, selectedCirclePaint);
+        } else if (currentState == STATE_COUNTING) {
+            // Draw active fingers with pop-in animations
+            for (FingerPoint fp : activePointers.values()) {
+                if (fp.currentRadius > 0) {
+                    canvas.drawCircle(fp.x, fp.y, fp.currentRadius, circlePaint);
+
+                    // Draw contracting 3-second countdown ring if 2+ fingers active
+                    if (activePointers.size() >= 2 && countdownProgress > 0) {
+                        float ringRadius = fp.currentRadius + (70f * countdownProgress);
+                        int ringAlpha = (int) (180 * countdownProgress);
+                        ringPaint.setAlpha(ringAlpha);
+                        canvas.drawCircle(fp.x, fp.y, ringRadius, ringPaint);
+                    }
+                }
+            }
+        }
+    }
+
+    // Color interpolation helper
+    private int interpolateColor(int colorA, int colorB, float fraction) {
+        float aA = (Color.alpha(colorA) + fraction * (Color.alpha(colorB) - Color.alpha(colorA)));
+        float rA = (Color.red(colorA) + fraction * (Color.red(colorB) - Color.red(colorA)));
+        float gA = (Color.green(colorA) + fraction * (Color.green(colorB) - Color.green(colorA)));
+        float bA = (Color.blue(colorA) + fraction * (Color.blue(colorB) - Color.blue(colorA)));
+        return Color.argb((int) aA, (int) rA, (int) gA, (int) bA);
+    }
+}
